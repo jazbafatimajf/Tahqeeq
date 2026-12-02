@@ -1,0 +1,19 @@
+# Environment secrets & service accounts
+.env
+.env.*
+!.env.example
+*firebase-adminsdk*.json
+service-account*.json
+serviceAccountKey*.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.local_firestore_cache.json
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/

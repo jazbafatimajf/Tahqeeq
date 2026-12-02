@@ -124,7 +124,7 @@ export const QueryComposer: React.FC<QueryComposerProps> = ({
       <div className="input-box-wrap">
         <textarea
           className={`query-textarea ${isUrdu ? "urdu-text" : ""}`}
-          dir={isUrdu ? "rtl" : "ltr"}
+          dir="auto"
           value={rawText}
           onChange={(e) => onRawTextChange(e.target.value)}
           placeholder={

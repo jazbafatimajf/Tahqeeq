@@ -44,7 +44,10 @@ class FirestoreService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._db: Optional[Any] = None
-        self._local_cache_path = Path(__file__).resolve().parents[2] / ".local_firestore_cache.json"
+        if os.environ.get("VERCEL"):
+            self._local_cache_path = Path("/tmp/.local_firestore_cache.json")
+        else:
+            self._local_cache_path = Path(__file__).resolve().parents[2] / ".local_firestore_cache.json"
         self.storage_mode: str = "uninitialized"
         self._init_backend()
 
@@ -53,8 +56,14 @@ class FirestoreService:
         try:
             if not firebase_admin._apps:
                 cred = None
-                if self.settings.firebase_credentials_json.strip():
-                    cred_dict = json.loads(self.settings.firebase_credentials_json)
+                raw_json = (
+                    self.settings.firebase_service_account_json.strip()
+                    or self.settings.firebase_credentials_json.strip()
+                )
+                if raw_json:
+                    cred_dict = json.loads(raw_json)
+                    if isinstance(cred_dict.get("private_key"), str):
+                        cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
                     cred = credentials.Certificate(cred_dict)
                 elif self.settings.firebase_credentials_path.strip():
                     cred_path = Path(self.settings.firebase_credentials_path).expanduser()

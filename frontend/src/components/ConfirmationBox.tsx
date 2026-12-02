@@ -41,7 +41,7 @@ export const ConfirmationBox: React.FC<ConfirmationBoxProps> = ({
             id="confirm-transcript"
             type="text"
             className={`field-input ${isTranscriptUrdu ? "urdu-text" : ""}`}
-            dir={isTranscriptUrdu ? "rtl" : "ltr"}
+            dir="auto"
             value={transcript}
             onChange={(e) => onTranscriptChange(e.target.value)}
             placeholder="Original Urdu or English text"

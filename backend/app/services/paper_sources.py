@@ -95,6 +95,29 @@ def reconstruct_openalex_abstract(inverted_index: Optional[Dict[str, List[int]]]
     return " ".join(word for _, word in position_words)
 
 
+def _mask_secret(text: str, secret: Optional[str] = None) -> str:
+    """Mask API keys or bearer tokens in URLs and error strings."""
+    masked = re.sub(r"(api_key=)[^&\s\"']+", r"\1***", text, flags=re.IGNORECASE)
+    masked = re.sub(r"(Bearer\s+)[^\s\"']+", r"\1***", masked, flags=re.IGNORECASE)
+    if secret and secret.strip():
+        masked = masked.replace(secret.strip(), "***")
+    return masked
+
+
+def _sanitize_exception(exc: Exception, secret: Optional[str] = None) -> Exception:
+    """Return an exception with any API key or keyed URL masked."""
+    safe_msg = _mask_secret(str(exc), secret)
+    if isinstance(exc, httpx.HTTPStatusError):
+        safe_url = _mask_secret(str(exc.request.url), secret)
+        safe_req = httpx.Request(exc.request.method, safe_url)
+        return httpx.HTTPStatusError(safe_msg, request=safe_req, response=exc.response)
+    if isinstance(exc, httpx.RequestError):
+        safe_url = _mask_secret(str(exc.request.url), secret)
+        safe_req = httpx.Request(exc.request.method, safe_url)
+        return type(exc)(safe_msg, request=safe_req)
+    return RuntimeError(safe_msg)
+
+
 async def request_with_retry(
     client: httpx.AsyncClient,
     method: str,
@@ -104,6 +127,7 @@ async def request_with_retry(
     headers: Optional[Dict[str, str]] = None,
     max_attempts: int = 3,
     base_delay: float = 0.8,
+    secret: Optional[str] = None,
 ) -> httpx.Response:
     """Execute an async HTTP request with exponential backoff on transient failures."""
     last_exc: Optional[Exception] = None
@@ -117,7 +141,7 @@ async def request_with_retry(
             resp.raise_for_status()
             return resp
         except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
-            last_exc = exc
+            last_exc = _sanitize_exception(exc, secret)
             if attempt >= max_attempts:
                 break
             await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
@@ -130,9 +154,40 @@ class PaperSourceClient:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.headers = {
-            "User-Agent": f"ResearchVerifier/1.0 (mailto:{settings.openalex_mailto})"
-        }
+        api_key = (settings.openalex_api_key or "").strip()
+        mailto = (settings.openalex_mailto or "").strip()
+        user_agent = (
+            f"ResearchVerifier/1.0 (mailto:{mailto})"
+            if (not api_key and mailto)
+            else "ResearchVerifier/1.0"
+        )
+        self.headers = {"User-Agent": user_agent}
+
+    async def _openalex_get(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> httpx.Response:
+        """Send an OpenAlex GET request using OPENALEX_API_KEY, falling back to mailto or neither."""
+        req_params = dict(params or {})
+        req_headers: Dict[str, str] = {}
+        api_key = (self.settings.openalex_api_key or "").strip()
+        mailto = (self.settings.openalex_mailto or "").strip()
+
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        elif mailto:
+            req_params["mailto"] = mailto
+
+        return await request_with_retry(
+            client,
+            "GET",
+            url,
+            params=req_params,
+            headers=req_headers or None,
+            secret=api_key or None,
+        )
 
     async def search_sources(
         self,
@@ -174,9 +229,8 @@ class PaperSourceClient:
             "search": query,
             "per-page": limit,
             "filter": "has_abstract:true",
-            "mailto": self.settings.openalex_mailto,
         }
-        resp = await request_with_retry(client, "GET", OPENALEX_URL, params=params)
+        resp = await self._openalex_get(client, OPENALEX_URL, params=params)
         data = resp.json()
         papers: List[CandidatePaper] = []
         for work in data.get("results", []):
@@ -471,3 +525,7 @@ def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
         if cleaned:
             pages_text.append(cleaned)
     return "\n\n".join(pages_text)[:65000]
+
+
+PaperSourceService = PaperSourceClient
+

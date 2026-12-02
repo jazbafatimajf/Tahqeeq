@@ -33,12 +33,14 @@ def _strip_json_fences(raw: str) -> str:
     return cleaned.strip()
 
 
+def _contains_devanagari(text: str) -> bool:
+    """Return True if text contains any Hindi Devanagari script characters."""
+    return bool(re.search(r"[\u0900-\u097F]", text))
+
+
 def detect_script_language(text: str) -> str:
-    """Detect whether text uses Urdu/Arabic script, English Latin script, or mixed."""
+    """Detect whether text uses Urdu/Arabic script or English Latin script."""
     has_urdu = bool(re.search(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]", text))
-    has_latin = bool(re.search(r"[A-Za-z]", text))
-    if has_urdu and has_latin:
-        return "mixed"
     if has_urdu:
         return "ur"
     return "en"
@@ -100,7 +102,21 @@ class GeminiService:
         assert last_exc is not None
         raise last_exc
 
-    async def transcribe_and_translate(
+    async def _ensure_urdu_script(self, text: str) -> str:
+        """If Devanagari accidentally appears in an Urdu transcript, convert it to Urdu Perso-Arabic script."""
+        if not _contains_devanagari(text):
+            return text
+        prompt = (
+            "Convert the following text from Devanagari script into standard Urdu Perso-Arabic script "
+            "(نستعلیق / اردو رسم الخط). Keep any English technical terms if present, and NEVER output Devanagari.\n"
+            f"Text: {text}\n"
+            'Return JSON: {"urdu_text": "..."}'
+        )
+        data = await self._generate_json(prompt, temperature=0.0)
+        converted = (data.get("urdu_text") or "").strip()
+        return converted if converted and not _contains_devanagari(converted) else text
+
+    async def transcribe_and_translate_query(
         self,
         *,
         text: Optional[str] = None,
@@ -108,27 +124,43 @@ class GeminiService:
         audio_mime_type: Optional[str] = None,
     ) -> TranscribeResponse:
         """Transcribe audio (Urdu/English) or normalize typed text and produce an English search query."""
+        script_rule = (
+            "CRITICAL SCRIPT RULE:\n"
+            "- Whenever the speaker/user uses Urdu or mixed Urdu-English (including Roman Urdu), "
+            "ALWAYS write `transcript` in standard Urdu Perso-Arabic script (نستعلیق / اردو رسم الخط) — "
+            "NEVER in Hindi Devanagari script (देवनागरी), and set `detected_language` to 'ur'.\n"
+            "- Only output Latin script in `transcript` and set `detected_language` to 'en' when the input is primarily in English.\n"
+            "- Keep `english_query` as a concise, high-precision English academic search query or claim.\n"
+        )
+
         if audio_bytes:
             mime = audio_mime_type or "audio/webm"
             prompt = (
                 "Listen carefully to this spoken academic research question or claim. "
-                "The speaker may speak in Urdu, English, or code-switched Urdu/English. "
-                "1) Transcribe exactly what the speaker said in `transcript` (use Urdu script for Urdu words, English for English words). "
-                "2) Translate/refine it into a clear, concise English academic search query or claim in `english_query`. "
-                "3) Set `detected_language` to 'ur', 'en', or 'mixed'. "
-                'Return JSON: {"transcript": "...", "english_query": "...", "detected_language": "ur|en|mixed"}.'
+                "The speaker may speak in Urdu, English, or mixed Urdu-English.\n\n"
+                f"{script_rule}\n"
+                "1) Transcribe what the speaker said in `transcript` following the script rule above.\n"
+                "2) Translate/refine it into a concise English academic search query or claim in `english_query`.\n"
+                "3) Set `detected_language` to 'ur' (for Urdu or mixed Urdu-English) or 'en' (only when primarily English).\n"
+                'Return JSON: {"transcript": "...", "english_query": "...", "detected_language": "ur|en"}.'
             )
             audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime)
             data = await self._generate_json([prompt, audio_part], temperature=0.1)
             transcript = (data.get("transcript") or "").strip()
+            if _contains_devanagari(transcript):
+                transcript = await self._ensure_urdu_script(transcript)
             english_query = (data.get("english_query") or transcript).strip()
-            lang = data.get("detected_language") or detect_script_language(transcript)
-            if lang not in {"ur", "en", "mixed"}:
+            raw_lang = str(data.get("detected_language") or "").strip().lower()
+            if raw_lang in {"ur", "mixed"} or detect_script_language(transcript) == "ur":
+                lang = "ur"
+            elif raw_lang == "en":
                 lang = "en"
+            else:
+                lang = detect_script_language(transcript)
             return TranscribeResponse(
                 transcript=transcript,
                 english_query=english_query,
-                detected_language=lang,
+                detected_language=lang,  # type: ignore[arg-type]
                 input_type="audio",
             )
 
@@ -138,24 +170,46 @@ class GeminiService:
 
         detected = detect_script_language(cleaned_text)
         prompt = (
-            "You preprocess a user's academic research query or claim (which may be in Urdu, Roman Urdu, English, or mixed).\n"
+            "You preprocess a user's typed academic research query or claim "
+            "(which may be in Urdu Perso-Arabic script, Roman Urdu, mixed Urdu-English, or English).\n\n"
+            f"{script_rule}\n"
             f"User input: {cleaned_text}\n\n"
-            "1) Preserve the user's input cleanly in `transcript` (fix only obvious spacing issues).\n"
-            "2) Produce a concise, high-precision English academic search query or claim statement in `english_query`.\n"
-            "3) Set `detected_language` to 'ur', 'en', or 'mixed'.\n"
-            'Return JSON: {"transcript": "...", "english_query": "...", "detected_language": "ur|en|mixed"}.'
+            "1) Output `transcript`: if the input is Urdu, Roman Urdu, or mixed Urdu-English, "
+            "write it cleanly in standard Urdu Perso-Arabic script (نستعلیق / اردو رسم الخط) — NEVER Devanagari; "
+            "if the input is primarily English, preserve the English text cleanly in Latin script.\n"
+            "2) Output `english_query`: a concise, high-precision English academic search query or claim.\n"
+            "3) Set `detected_language` to 'ur' (for Urdu, Roman Urdu, or mixed Urdu-English) or 'en' (only when primarily English).\n"
+            'Return JSON: {"transcript": "...", "english_query": "...", "detected_language": "ur|en"}.'
         )
         data = await self._generate_json(prompt, temperature=0.1)
         transcript = (data.get("transcript") or cleaned_text).strip()
+        if _contains_devanagari(transcript):
+            transcript = await self._ensure_urdu_script(transcript)
         english_query = (data.get("english_query") or cleaned_text).strip()
-        lang = data.get("detected_language") or detected
-        if lang not in {"ur", "en", "mixed"}:
+        raw_lang = str(data.get("detected_language") or "").strip().lower()
+        if raw_lang in {"ur", "mixed"} or detect_script_language(transcript) == "ur":
+            lang = "ur"
+        elif raw_lang == "en":
+            lang = "en"
+        else:
             lang = detected
         return TranscribeResponse(
             transcript=transcript,
             english_query=english_query,
             detected_language=lang,  # type: ignore[arg-type]
             input_type="text",
+        )
+
+    async def transcribe_and_translate(
+        self,
+        *,
+        text: Optional[str] = None,
+        audio_bytes: Optional[bytes] = None,
+        audio_mime_type: Optional[str] = None,
+    ) -> TranscribeResponse:
+        """Backward-compatible alias for transcribe_and_translate_query."""
+        return await self.transcribe_and_translate_query(
+            text=text, audio_bytes=audio_bytes, audio_mime_type=audio_mime_type
         )
 
     async def evaluate_search_candidates_and_refine(

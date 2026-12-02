@@ -27,7 +27,7 @@ from app.schemas.models import (
 )
 from app.services.firestore_service import FirestoreService, make_cache_key
 from app.services.gemini_service import GeminiService
-from app.services.paper_sources import PaperSourceClient
+from app.services.paper_sources import PaperSourceClient, PaperSourceService
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["research-verifier"])
@@ -35,22 +35,36 @@ router = APIRouter(prefix="/api", tags=["research-verifier"])
 _firestore_singleton: Optional[FirestoreService] = None
 
 
-def get_firestore(settings: Settings = Depends(get_settings)) -> FirestoreService:
-    """Provide singleton FirestoreService instance."""
+def get_firestore(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> FirestoreService:
+    """Provide initialized FirestoreService from app.state or singleton fallback."""
+    svc = getattr(request.app.state, "firestore_service", None)
+    if svc is not None:
+        return svc
     global _firestore_singleton
     if _firestore_singleton is None:
         _firestore_singleton = FirestoreService(settings)
     return _firestore_singleton
 
 
-def get_gemini(settings: Settings = Depends(get_settings)) -> GeminiService:
-    """Provide GeminiService instance."""
-    return GeminiService(settings)
+def get_gemini(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> GeminiService:
+    """Provide GeminiService from app.state or construct one."""
+    svc = getattr(request.app.state, "gemini_service", None)
+    return svc if svc is not None else GeminiService(settings)
 
 
-def get_paper_sources(settings: Settings = Depends(get_settings)) -> PaperSourceClient:
-    """Provide PaperSourceClient instance."""
-    return PaperSourceClient(settings)
+def get_paper_sources(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> PaperSourceClient:
+    """Provide PaperSourceService from app.state or construct one."""
+    svc = getattr(request.app.state, "paper_source_service", None)
+    return svc if svc is not None else PaperSourceService(settings)
 
 
 def compute_counts(papers: List[AnalyzedPaper]) -> tuple[VerdictCounts, str, int, int, str]:
@@ -317,6 +331,10 @@ async def transcribe_query(
         raise HTTPException(status_code=400, detail="Provide either 'text' or 'audio'.")
 
     try:
+        if hasattr(gemini_svc, "transcribe_and_translate_query"):
+            return await gemini_svc.transcribe_and_translate_query(
+                text=text, audio_bytes=audio_bytes, audio_mime_type=audio_mime_type
+            )
         return await gemini_svc.transcribe_and_translate(
             text=text, audio_bytes=audio_bytes, audio_mime_type=audio_mime_type
         )

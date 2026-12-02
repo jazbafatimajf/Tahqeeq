@@ -188,8 +188,19 @@ class CheckerAgent:
         if not candidates:
             return []
 
-        sem = asyncio.Semaphore(4)
-        total = len(candidates)
+        target_max = (
+            self.settings.max_papers_deep
+            if depth == "deep"
+            else self.settings.max_papers_analyzed
+        )
+        pool = (
+            candidates[: target_max + 2]
+            if depth == "deep"
+            else candidates
+        )
+
+        sem = asyncio.Semaphore(5 if depth == "deep" else 4)
+        total = len(pool)
         completed = 0
         lock = asyncio.Lock()
 
@@ -215,7 +226,7 @@ class CheckerAgent:
                         await on_progress(completed, total, status_msg)
                 return analyzed
 
-        results = await asyncio.gather(*(process_one(c) for c in candidates))
+        results = await asyncio.gather(*(process_one(c) for c in pool))
         kept = [r for r in results if r is not None]
         # Prefer Directly relevant papers and Full text papers first
         kept.sort(
@@ -225,7 +236,7 @@ class CheckerAgent:
                 -(p.year or 0),
             )
         )
-        return kept[: self.settings.max_papers_analyzed]
+        return kept[:target_max]
 
     async def _analyze_single_paper(
         self,
@@ -251,7 +262,14 @@ class CheckerAgent:
         full_text_url: Optional[str] = None
 
         if depth == "deep":
-            fetched_text, fetched_url = await self.paper_sources.fetch_full_text(candidate)
+            try:
+                fetched_text, fetched_url = await asyncio.wait_for(
+                    self.paper_sources.fetch_full_text(candidate),
+                    timeout=min(self.settings.fulltext_timeout_seconds, 14.0),
+                )
+            except asyncio.TimeoutError:
+                logger.debug("Full-text fetch timed out for %s; falling back to abstract.", candidate.paper_id)
+                fetched_text, fetched_url = None, None
             if fetched_text:
                 analysis_text = fetched_text
                 text_source = "full_text"

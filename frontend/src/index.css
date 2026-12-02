@@ -236,8 +236,10 @@ body {
   transition: border-color 0.15s ease;
 }
 
-.query-textarea.urdu-text {
+.query-textarea.urdu-text,
+.field-input.urdu-text {
   font-size: 1.05rem;
+  text-align: start;
 }
 
 .query-textarea:focus {

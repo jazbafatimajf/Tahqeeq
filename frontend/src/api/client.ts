@@ -8,7 +8,22 @@ import type {
   UrduTranslationBundle,
 } from "../types";
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+function resolveApiRoot(): string {
+  const configured = (
+    import.meta.env.VITE_API_URL ||
+    import.meta.env.VITE_API_BASE_URL ||
+    ""
+  )
+    .trim()
+    .replace(/\/$/, "");
+
+  if (configured) {
+    return configured.endsWith("/api") ? configured : `${configured}/api`;
+  }
+  return import.meta.env.DEV ? "http://localhost:8000/api" : "/api";
+}
+
+const API_ROOT = resolveApiRoot();
 
 async function parseError(res: Response): Promise<string> {
   try {
@@ -20,13 +35,13 @@ async function parseError(res: Response): Promise<string> {
 }
 
 export async function fetchShowcases(): Promise<ShowcaseItem[]> {
-  const res = await fetch(`${API_BASE}/api/showcase`);
+  const res = await fetch(`${API_ROOT}/showcase`);
   if (!res.ok) throw new Error(await parseError(res));
   return res.json();
 }
 
 export async function fetchCachedSearch(cacheKey: string): Promise<SearchResult> {
-  const res = await fetch(`${API_BASE}/api/searches/${encodeURIComponent(cacheKey)}`);
+  const res = await fetch(`${API_ROOT}/searches/${encodeURIComponent(cacheKey)}`);
   if (!res.ok) throw new Error(await parseError(res));
   return res.json();
 }
@@ -43,7 +58,7 @@ export async function transcribeInput(params: {
     const ext = params.audioBlob.type.includes("mp4") ? "mp4" : "webm";
     form.append("audio", params.audioBlob, `recording.${ext}`);
   }
-  const res = await fetch(`${API_BASE}/api/transcribe`, {
+  const res = await fetch(`${API_ROOT}/transcribe`, {
     method: "POST",
     body: form,
   });
@@ -60,9 +75,9 @@ export async function runStreamedSearch(params: {
   onProgress: (event: ProgressEvent) => void;
 }): Promise<SearchResult> {
   const endpoint =
-    params.mode === "research" ? "/api/research/stream" : "/api/verify-claim/stream";
+    params.mode === "research" ? "/research/stream" : "/verify-claim/stream";
 
-  const res = await fetch(`${API_BASE}${endpoint}`, {
+  const res = await fetch(`${API_ROOT}${endpoint}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -117,7 +132,7 @@ export async function runStreamedSearch(params: {
 export async function translateToUrdu(
   result: SearchResult
 ): Promise<{ urdu_translation: UrduTranslationBundle; from_cache: boolean }> {
-  const res = await fetch(`${API_BASE}/api/translate-urdu`, {
+  const res = await fetch(`${API_ROOT}/translate-urdu`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
