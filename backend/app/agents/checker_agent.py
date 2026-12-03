@@ -18,7 +18,7 @@ from app.schemas.models import (
     VerifiedQuote,
 )
 from app.services.gemini_service import GeminiService
-from app.services.paper_sources import PaperSourceClient
+from app.services.paper_sources import PaperSourceClient, has_fulltext_route
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +195,25 @@ class CheckerAgent:
         )
         return analyzed
 
+    async def _fetch_candidate_full_text(
+        self, cand: CandidatePaper
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Fetch full text for a single candidate with generous timeout for multi-route fallback."""
+        outer_timeout = max(self.settings.fulltext_timeout_seconds * 2.5, 25.0)
+        try:
+            if hasattr(self.paper_sources, "fetch_full_text_with_reason"):
+                return await asyncio.wait_for(
+                    self.paper_sources.fetch_full_text_with_reason(cand),
+                    timeout=outer_timeout,
+                )
+            fetched_text, fetched_url = await asyncio.wait_for(
+                self.paper_sources.fetch_full_text(cand),
+                timeout=outer_timeout,
+            )
+            return fetched_text, fetched_url, (None if fetched_text else "no open-access link")
+        except asyncio.TimeoutError:
+            return None, None, "timeout"
+
     async def analyze_candidates_with_trace(
         self,
         *,
@@ -213,7 +232,7 @@ class CheckerAgent:
             if depth == "deep"
             else self.settings.max_papers_analyzed
         )
-        pool = candidates[: target_max + 2] if depth == "deep" else candidates
+        pool = list(candidates)
 
         # Compatibility fallback for unit-test stubs that only implement single-paper methods
         if not (
@@ -291,81 +310,169 @@ class CheckerAgent:
             relevant_candidates.append((c, rel, reason))
 
         relevant_candidates.sort(
-            key=lambda item: (0 if item[1] == "Directly relevant" else 1, -(item[0].year or 0))
-        )
-        kept_entries = relevant_candidates[:target_max]
-        skipped_entries = relevant_candidates[target_max:]
-
-        for cand, rel, rel_reason in skipped_entries:
-            trace_by_id[cand.paper_id] = PaperTraceRow(
-                paper_id=cand.paper_id,
-                title=cand.title,
-                year=cand.year,
-                doi=cand.doi,
-                source=cand.source,
-                relevance_verdict=rel,  # type: ignore[arg-type]
-                relevance_reason=rel_reason,
-                text_used="abstract only",
-                full_text_failure_reason=None,
-                extracted_claim=None,
-                study_type=None,
-                sample_size=None,
-                quote_verification_result="skipped",
-                quote_verification_reason=f"Skipped (exceeded max {target_max} analyzed papers).",
-                final_label="Unrelated",
-                final_reason=f"Not analyzed (exceeded max {target_max} paper cap).",
+            key=lambda item: (
+                0 if item[1] == "Directly relevant" else 1,
+                0 if (depth == "deep" and has_fulltext_route(item[0])) else 1,
+                -(item[0].year or 0),
             )
+        )
 
-        if not kept_entries:
+        if not relevant_candidates:
             ordered_trace = [trace_by_id[c.paper_id] for c in pool if c.paper_id in trace_by_id]
             return [], ordered_trace
 
-        total = len(kept_entries)
-        if on_progress:
-            await on_progress(0, total, f"Screened {len(pool)} papers; preparing {total} relevant papers...")
-
-        # Step 2: Acquire text (Abstract only in Quick mode; open-access full text in Deep mode)
+        # Step 2: Select up to target_max papers (in Deep mode, backfill across relevant_candidates until target_max full-text papers succeed)
         paper_texts: Dict[str, Tuple[str, str, str, Optional[str], Optional[str]]] = {}
-        for idx, (cand, _, _) in enumerate(kept_entries, start=1):
-            analysis_text = cand.abstract
-            text_source = "abstract_only"
-            matched_in = "abstract"
-            full_text_url: Optional[str] = None
-            ft_failure: Optional[str] = None
+        kept_entries: List[Tuple[CandidatePaper, str, str]] = []
 
-            if depth == "deep":
-                try:
-                    if hasattr(self.paper_sources, "fetch_full_text_with_reason"):
-                        fetched_text, fetched_url, ft_failure = await asyncio.wait_for(
-                            self.paper_sources.fetch_full_text_with_reason(cand),
-                            timeout=min(self.settings.fulltext_timeout_seconds, 14.0),
+        if depth == "deep":
+            if on_progress:
+                await on_progress(
+                    0,
+                    target_max,
+                    f"Screened {len(pool)} papers ({len(relevant_candidates)} relevant); fetching up to {target_max} full-text papers...",
+                )
+
+            full_text_entries: List[Tuple[CandidatePaper, str, str]] = []
+            abstract_backups: List[Tuple[CandidatePaper, str, str, str]] = []
+            cursor = 0
+
+            while cursor < len(relevant_candidates) and len(full_text_entries) < target_max:
+                needed = target_max - len(full_text_entries)
+                wave_size = min(needed, 3)
+                wave = relevant_candidates[cursor : cursor + wave_size]
+                cursor += len(wave)
+
+                results = await asyncio.gather(
+                    *(self._fetch_candidate_full_text(cand) for cand, _, _ in wave)
+                )
+
+                for (cand, rel, rel_reason), (fetched_text, fetched_url, ft_failure) in zip(wave, results):
+                    if fetched_text and len(full_text_entries) < target_max:
+                        full_text_entries.append((cand, rel, rel_reason))
+                        paper_texts[cand.paper_id] = (
+                            fetched_text,
+                            "full_text",
+                            "full_text",
+                            fetched_url,
+                            None,
                         )
                     else:
-                        fetched_text, fetched_url = await asyncio.wait_for(
-                            self.paper_sources.fetch_full_text(cand),
-                            timeout=min(self.settings.fulltext_timeout_seconds, 14.0),
+                        reason_fail = ft_failure or "no open-access link"
+                        abstract_backups.append((cand, rel, rel_reason, reason_fail))
+                        paper_texts[cand.paper_id] = (
+                            cand.abstract,
+                            "abstract_only",
+                            "abstract",
+                            None,
+                            reason_fail,
                         )
-                        if not fetched_text:
-                            ft_failure = "no open-access link"
-                except asyncio.TimeoutError:
-                    fetched_text, fetched_url, ft_failure = None, None, "timeout"
 
-                if fetched_text:
-                    analysis_text = fetched_text
-                    text_source = "full_text"
-                    matched_in = "full_text"
-                    full_text_url = fetched_url
-                    ft_failure = None
+                if on_progress:
+                    await on_progress(
+                        len(full_text_entries),
+                        target_max,
+                        f"Full text {len(full_text_entries)}/{target_max} retrieved (checked {cursor}/{len(relevant_candidates)} relevant)...",
+                    )
 
-            paper_texts[cand.paper_id] = (
-                analysis_text,
-                text_source,
-                matched_in,
-                full_text_url,
-                ft_failure,
+            kept_entries = list(full_text_entries)
+            if len(kept_entries) < target_max and abstract_backups:
+                abstract_backups.sort(
+                    key=lambda item: (0 if item[1] == "Directly relevant" else 1, -(item[0].year or 0))
+                )
+                needed_backups = target_max - len(kept_entries)
+                used_backups = abstract_backups[:needed_backups]
+                unused_backups = abstract_backups[needed_backups:]
+                kept_entries.extend((c, r, rr) for c, r, rr, _ in used_backups)
+            else:
+                unused_backups = abstract_backups
+
+            for cand, rel, rel_reason, fail_reason in unused_backups:
+                trace_by_id[cand.paper_id] = PaperTraceRow(
+                    paper_id=cand.paper_id,
+                    title=cand.title,
+                    year=cand.year,
+                    doi=cand.doi,
+                    source=cand.source,
+                    relevance_verdict=rel,  # type: ignore[arg-type]
+                    relevance_reason=rel_reason,
+                    text_used="abstract only",
+                    full_text_failure_reason=fail_reason,
+                    extracted_claim=None,
+                    study_type=None,
+                    sample_size=None,
+                    quote_verification_result="skipped",
+                    quote_verification_reason=f"Backfilled by full-text paper ({fail_reason}); reached {target_max} deep papers.",
+                    final_label="Unrelated",
+                    final_reason=f"Not analyzed (replaced via deep-mode backfill after full text failed: {fail_reason}).",
+                )
+
+            for cand, rel, rel_reason in relevant_candidates[cursor:]:
+                trace_by_id[cand.paper_id] = PaperTraceRow(
+                    paper_id=cand.paper_id,
+                    title=cand.title,
+                    year=cand.year,
+                    doi=cand.doi,
+                    source=cand.source,
+                    relevance_verdict=rel,  # type: ignore[arg-type]
+                    relevance_reason=rel_reason,
+                    text_used="abstract only",
+                    full_text_failure_reason=None,
+                    extracted_claim=None,
+                    study_type=None,
+                    sample_size=None,
+                    quote_verification_result="skipped",
+                    quote_verification_reason=f"Skipped (already reached {target_max} analyzed deep papers).",
+                    final_label="Unrelated",
+                    final_reason=f"Not analyzed (exceeded max {target_max} paper cap).",
+                )
+
+            logger.info(
+                "Deep mode selection: target=%d full_text=%d abstract_backup=%d total_kept=%d "
+                "attempted_ft=%d relevant_pool=%d total_candidates=%d",
+                target_max,
+                len(full_text_entries),
+                max(0, len(kept_entries) - len(full_text_entries)),
+                len(kept_entries),
+                cursor,
+                len(relevant_candidates),
+                len(pool),
             )
-            if on_progress and depth == "deep":
-                await on_progress(idx, total, f"Retrieved text ({idx}/{total}): {cand.title[:65]}")
+        else:
+            kept_entries = relevant_candidates[:target_max]
+            skipped_entries = relevant_candidates[target_max:]
+
+            for cand, rel, rel_reason in skipped_entries:
+                trace_by_id[cand.paper_id] = PaperTraceRow(
+                    paper_id=cand.paper_id,
+                    title=cand.title,
+                    year=cand.year,
+                    doi=cand.doi,
+                    source=cand.source,
+                    relevance_verdict=rel,  # type: ignore[arg-type]
+                    relevance_reason=rel_reason,
+                    text_used="abstract only",
+                    full_text_failure_reason=None,
+                    extracted_claim=None,
+                    study_type=None,
+                    sample_size=None,
+                    quote_verification_result="skipped",
+                    quote_verification_reason=f"Skipped (exceeded max {target_max} analyzed papers).",
+                    final_label="Unrelated",
+                    final_reason=f"Not analyzed (exceeded max {target_max} paper cap).",
+                )
+
+            for cand, _, _ in kept_entries:
+                paper_texts[cand.paper_id] = (cand.abstract, "abstract_only", "abstract", None, None)
+
+            if on_progress:
+                await on_progress(
+                    0,
+                    len(kept_entries),
+                    f"Screened {len(pool)} papers; preparing {len(kept_entries)} relevant papers...",
+                )
+
+        total = len(kept_entries)
 
         # Step 3 & 4: ONE batched Gemini call for claims & quotes (+ batched retries only for unverified quotes)
         max_attempts = min(max(self.settings.max_checker_retries, 1), 3)
@@ -479,8 +586,8 @@ class CheckerAgent:
 
         analyzed_list.sort(
             key=lambda p: (
-                0 if p.relevance == "Directly relevant" else 1,
                 0 if p.text_source == "full_text" else 1,
+                0 if p.relevance == "Directly relevant" else 1,
                 -(p.year or 0),
             )
         )
@@ -504,7 +611,10 @@ class CheckerAgent:
         kept: List[AnalyzedPaper] = []
         trace_rows: List[PaperTraceRow] = []
 
+        full_text_kept = 0
         for candidate in pool:
+            if depth == "deep" and full_text_kept >= target_max:
+                break
             async with sem:
                 try:
                     analyzed = await self._analyze_single_paper(
@@ -515,6 +625,8 @@ class CheckerAgent:
                     analyzed = None
                 if analyzed is not None:
                     kept.append(analyzed)
+                    if analyzed.text_source == "full_text":
+                        full_text_kept += 1
                     any_verified = any(q.verified for q in analyzed.quotes)
                     text_label = "full text" if analyzed.text_source == "full_text" else "abstract only"
                     trace_rows.append(
@@ -573,8 +685,8 @@ class CheckerAgent:
 
         kept.sort(
             key=lambda p: (
-                0 if p.relevance == "Directly relevant" else 1,
                 0 if p.text_source == "full_text" else 1,
+                0 if p.relevance == "Directly relevant" else 1,
                 -(p.year or 0),
             )
         )
@@ -727,14 +839,7 @@ class CheckerAgent:
         full_text_url: Optional[str] = None
 
         if depth == "deep":
-            try:
-                fetched_text, fetched_url = await asyncio.wait_for(
-                    self.paper_sources.fetch_full_text(candidate),
-                    timeout=min(self.settings.fulltext_timeout_seconds, 14.0),
-                )
-            except asyncio.TimeoutError:
-                logger.debug("Full-text fetch timed out for %s; falling back to abstract.", candidate.paper_id)
-                fetched_text, fetched_url = None, None
+            fetched_text, fetched_url, _ = await self._fetch_candidate_full_text(candidate)
             if fetched_text:
                 analysis_text = fetched_text
                 text_source = "full_text"

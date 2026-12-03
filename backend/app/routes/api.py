@@ -34,6 +34,8 @@ from app.services.paper_sources import PaperSourceClient, PaperSourceService
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["research-verifier"])
 
+CURRENT_PIPELINE_VERSION = 2
+
 _firestore_singleton: Optional[FirestoreService] = None
 
 
@@ -107,18 +109,44 @@ async def execute_pipeline(
     if not payload.bypass_cache:
         cached = await firestore_svc.get_cached_search(cache_key)
         if cached is not None:
-            if emit:
-                await emit(
-                    ProgressEvent(
-                        stage="complete",
-                        message="Loaded cached results from Firestore.",
-                        completed=cached.analyzed_count,
-                        total=cached.analyzed_count,
-                        percent=100,
-                        result=cached,
-                    )
+            is_stale_deep = (
+                payload.depth == "deep"
+                and cached.pipeline_version < CURRENT_PIPELINE_VERSION
+                and cached.full_text_count < settings.max_papers_deep
+            )
+            if is_stale_deep:
+                logger.info(
+                    "Ignoring stale v%d Deep cached result (%d/%d full text, storage=%s, key=%s); re-running.",
+                    cached.pipeline_version,
+                    cached.full_text_count,
+                    settings.max_papers_deep,
+                    firestore_svc.storage_mode,
+                    cache_key,
                 )
-            return cached
+            else:
+                abstract_only_count = max(0, cached.analyzed_count - cached.full_text_count)
+                logger.info(
+                    "Cache hit (storage=%s, key=%s, mode=%s, depth=%s): full_text=%d abstract_only=%d analyzed=%d",
+                    firestore_svc.storage_mode,
+                    cache_key,
+                    mode,
+                    payload.depth,
+                    cached.full_text_count,
+                    abstract_only_count,
+                    cached.analyzed_count,
+                )
+                if emit:
+                    await emit(
+                        ProgressEvent(
+                            stage="complete",
+                            message="Loaded cached results from Firestore.",
+                            completed=cached.analyzed_count,
+                            total=cached.analyzed_count,
+                            percent=100,
+                            result=cached,
+                        )
+                    )
+                return cached
 
     if not gemini_svc.is_configured:
         raise HTTPException(
@@ -151,7 +179,7 @@ async def execute_pipeline(
             )
 
     candidates, search_logs = await search_agent.run(
-        search_query, on_progress=on_search_progress
+        search_query, depth=payload.depth, on_progress=on_search_progress
     )
 
     # 2. Bounded Checker Agent Loop (max 3 retries per paper)
@@ -232,6 +260,19 @@ async def execute_pipeline(
         or f"Analyzed {analyzed_count} relevant papers: {verdict_summary}."
     ).strip()
 
+    target_count = settings.max_papers_deep if payload.depth == "deep" else settings.max_papers_analyzed
+    abstract_only_count = max(0, analyzed_count - full_text_count)
+    logger.info(
+        "Pipeline finished (mode=%s, depth=%s, storage=%s, target=%d): full_text=%d abstract_only=%d analyzed=%d",
+        mode,
+        payload.depth,
+        firestore_svc.storage_mode,
+        target_count,
+        full_text_count,
+        abstract_only_count,
+        analyzed_count,
+    )
+
     result = SearchResult(
         cache_key=cache_key,
         mode=mode,
@@ -249,6 +290,7 @@ async def execute_pipeline(
         trace=trace_rows,
         claim_parts=claim_parts,
         search_iterations=search_logs,
+        pipeline_version=CURRENT_PIPELINE_VERSION,
         from_cache=False,
     )
 

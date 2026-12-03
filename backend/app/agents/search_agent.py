@@ -7,9 +7,9 @@ import re
 from typing import Awaitable, Callable, List, Optional, Tuple
 
 from app.config import Settings
-from app.schemas.models import CandidatePaper, SearchIterationLog
+from app.schemas.models import CandidatePaper, DepthType, SearchIterationLog
 from app.services.gemini_service import GeminiService
-from app.services.paper_sources import PaperSourceClient, deduplicate_candidates
+from app.services.paper_sources import PaperSourceClient, deduplicate_candidates, has_fulltext_route
 
 logger = logging.getLogger(__name__)
 
@@ -45,10 +45,12 @@ class SearchAgent:
         self,
         english_query: str,
         *,
+        depth: DepthType = "quick",
         on_progress: ProgressCallback = None,
     ) -> Tuple[List[CandidatePaper], List[SearchIterationLog]]:
         """Execute bounded search loop (max 3 iterations / retries < 3)."""
         max_iterations = min(max(self.settings.max_search_retries, 1), 3)
+        per_source_limit = 12 if depth == "deep" else 8
         current_query = english_query.strip()
         seen_queries = {current_query.lower()}
         all_candidates: List[CandidatePaper] = []
@@ -67,7 +69,7 @@ class SearchAgent:
                 )
 
             batch, sources_queried = await self.paper_sources.search_sources(
-                current_query, per_source_limit=8
+                current_query, per_source_limit=per_source_limit
             )
             all_candidates = deduplicate_candidates(all_candidates + batch)
 
@@ -95,6 +97,19 @@ class SearchAgent:
                     f"Retrieved {len(all_candidates)} unique candidates with abstracts."
                     if sufficient
                     else f"Only {len(all_candidates)} candidates retrieved; broadening query."
+                )
+
+            oa_routable_count = sum(1 for c in all_candidates if has_fulltext_route(c))
+            if (
+                sufficient
+                and depth == "deep"
+                and oa_routable_count < self.settings.max_papers_deep
+                and retries + 1 < max_iterations
+            ):
+                sufficient = False
+                reason = (
+                    f"Only {oa_routable_count}/{self.settings.max_papers_deep} candidates have open-access full-text links; "
+                    "running another pass for deep-mode backfill."
                 )
 
             # Decision branch
@@ -159,4 +174,9 @@ class SearchAgent:
             current_query = next_query
             retries += 1
 
-        return all_candidates[: max(self.settings.max_papers_analyzed + 4, 12)], logs
+        max_pool = (
+            max(self.settings.max_papers_analyzed + 14, self.settings.max_papers_deep * 4, 24)
+            if depth == "deep"
+            else max(self.settings.max_papers_analyzed + 4, 12)
+        )
+        return all_candidates[:max_pool], logs

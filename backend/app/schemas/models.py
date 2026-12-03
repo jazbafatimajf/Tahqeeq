@@ -55,6 +55,7 @@ class CandidatePaper(BaseModel):
     arxiv_id: Optional[str] = None
     oa_pdf_url: Optional[str] = None
     oa_html_url: Optional[str] = None
+    extra_oa_urls: List[str] = Field(default_factory=list)
     is_open_access: bool = False
 
 
@@ -212,6 +213,7 @@ class SearchResult(BaseModel):
     claim_parts: Optional[ClaimParts] = None
     search_iterations: List[SearchIterationLog] = Field(default_factory=list)
     urdu_translation: Optional[UrduTranslationBundle] = None
+    pipeline_version: int = 1
     from_cache: bool = False
     is_showcase: bool = False
     showcase_label: Optional[str] = None

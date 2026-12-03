@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     max_search_retries: int = 3
     max_checker_retries: int = 3
     max_papers_analyzed: int = 10
-    max_papers_deep: int = 5
+    max_papers_deep: int = 6
     min_relevant_candidates: int = 5
 
     # CORS
