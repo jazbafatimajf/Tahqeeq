@@ -17,3 +17,5 @@ __pycache__/
 node_modules/
 dist/
 .vite/
+firebase-key.json
+research-verifier-*.json

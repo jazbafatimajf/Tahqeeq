@@ -44,7 +44,7 @@ class FirestoreService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._db: Optional[Any] = None
-        if os.environ.get("VERCEL"):
+        if os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"):
             self._local_cache_path = Path("/tmp/.local_firestore_cache.json")
         else:
             self._local_cache_path = Path(__file__).resolve().parents[2] / ".local_firestore_cache.json"

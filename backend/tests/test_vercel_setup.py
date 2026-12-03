@@ -101,3 +101,35 @@ async def test_deep_mode_caps_papers_at_max_papers_deep():
         query="test", mode="research", depth="deep", candidates=candidates
     )
     assert len(kept) == 5
+
+
+def test_cors_origins_include_vercel_and_strip_trailing_slashes():
+    default_settings = Settings(_env_file=None)
+    assert "https://tahqeeq-9tse.vercel.app" in default_settings.cors_origin_list
+    assert "http://localhost:5173" in default_settings.cors_origin_list
+    assert "http://127.0.0.1:5173" in default_settings.cors_origin_list
+
+    trailing = Settings(
+        _env_file=None,
+        cors_origins="https://tahqeeq-9tse.vercel.app/ , http://localhost:5173/",
+    )
+    assert trailing.cors_origin_list == [
+        "https://tahqeeq-9tse.vercel.app",
+        "http://localhost:5173",
+    ]
+
+
+def test_blank_firebase_env_falls_back_cleanly_on_vercel(monkeypatch):
+    monkeypatch.setattr("firebase_admin._apps", [])
+    monkeypatch.setenv("VERCEL", "1")
+    settings = Settings(
+        _env_file=None,
+        firebase_service_account_json="",
+        firebase_credentials_json="",
+        firebase_credentials_path="",
+        firestore_project_id="",
+        allow_local_cache_fallback=True,
+    )
+    fs = FirestoreService(settings)
+    assert fs.storage_mode == "local_fallback"
+    assert str(fs._local_cache_path).replace("\\", "/").endswith("/tmp/.local_firestore_cache.json")

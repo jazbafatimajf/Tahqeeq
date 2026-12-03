@@ -504,7 +504,7 @@ def extract_text_from_jats_xml(xml_text: str) -> str:
 
 def extract_text_from_html(html_text: str) -> str:
     """Extract readable article paragraphs from open-access HTML pages."""
-    soup = BeautifulSoup(html_text, "lxml")
+    soup = BeautifulSoup(html_text, "html.parser")
     for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
         tag.decompose()
     paragraphs = []
