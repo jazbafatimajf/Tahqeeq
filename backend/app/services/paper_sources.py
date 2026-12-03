@@ -391,62 +391,72 @@ class PaperSourceClient:
             )
         return papers
 
-    async def fetch_full_text(self, paper: CandidatePaper) -> Tuple[Optional[str], Optional[str]]:
+    async def fetch_full_text_with_reason(
+        self, paper: CandidatePaper
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         """Attempt to fetch free open-access full text (XML, HTML, or PDF).
 
-        Returns (full_text, full_text_url) or (None, None) when unavailable.
+        Returns (full_text, full_text_url, failure_reason) where failure_reason is one of:
+        'no open-access link', 'download failed', 'parse failed', 'timeout', or None on success.
         """
+        attempts: List[Tuple[str, str, int]] = []
+        if paper.pmcid:
+            attempts.append(("xml", EUROPE_PMC_FULLTEXT_URL.format(pmcid=paper.pmcid), 300))
+        if paper.arxiv_id and paper.oa_html_url:
+            attempts.append(("html", paper.oa_html_url, 300))
+        if paper.oa_pdf_url:
+            attempts.append(("pdf", paper.oa_pdf_url, 300))
+        if paper.oa_html_url and paper.is_open_access:
+            attempts.append(("html", paper.oa_html_url, 450))
+
+        if not attempts:
+            return None, None, "no open-access link"
+
+        last_failure = "download failed"
         async with httpx.AsyncClient(
             timeout=self.settings.fulltext_timeout_seconds,
             headers=self.headers,
             follow_redirects=True,
         ) as client:
-            # 1. Europe PMC XML is the cleanest structured open-access source.
-            if paper.pmcid:
-                xml_url = EUROPE_PMC_FULLTEXT_URL.format(pmcid=paper.pmcid)
+            for kind, url, min_delta in attempts:
                 try:
-                    resp = await request_with_retry(client, "GET", xml_url, max_attempts=2)
-                    text = extract_text_from_jats_xml(resp.text)
-                    if len(text) > len(paper.abstract) + 300:
-                        return text, xml_url
+                    resp = await request_with_retry(client, "GET", url, max_attempts=2)
+                except httpx.TimeoutException:
+                    last_failure = "timeout"
+                    continue
                 except Exception as exc:
-                    logger.debug("Europe PMC XML fetch failed for %s: %s", paper.pmcid, exc)
+                    logger.debug("Full-text download failed (%s) for %s: %s", kind, url, exc)
+                    last_failure = "download failed"
+                    continue
 
-            # 2. arXiv HTML version (fast) then arXiv PDF.
-            if paper.arxiv_id and paper.oa_html_url:
                 try:
-                    resp = await request_with_retry(client, "GET", paper.oa_html_url, max_attempts=2)
-                    text = extract_text_from_html(resp.text)
-                    if len(text) > len(paper.abstract) + 300:
-                        return text, paper.oa_html_url
-                except Exception as exc:
-                    logger.debug("arXiv HTML fetch failed for %s: %s", paper.arxiv_id, exc)
-
-            # 3. Direct OA PDF URL (arXiv, OpenAlex best_oa_location, Europe PMC).
-            if paper.oa_pdf_url:
-                try:
-                    resp = await request_with_retry(client, "GET", paper.oa_pdf_url, max_attempts=2)
                     content_type = resp.headers.get("content-type", "").lower()
-                    if "pdf" in content_type or resp.content[:4] == b"%PDF":
+                    if kind == "xml":
+                        text = extract_text_from_jats_xml(resp.text)
+                    elif kind == "pdf":
+                        if "pdf" not in content_type and resp.content[:4] != b"%PDF":
+                            last_failure = "parse failed"
+                            continue
                         text = await asyncio.to_thread(extract_text_from_pdf_bytes, resp.content)
-                        if len(text) > len(paper.abstract) + 300:
-                            return text, paper.oa_pdf_url
-                except Exception as exc:
-                    logger.debug("OA PDF fetch failed for %s: %s", paper.oa_pdf_url, exc)
-
-            # 4. Generic OA HTML landing page fallback.
-            if paper.oa_html_url and paper.is_open_access:
-                try:
-                    resp = await request_with_retry(client, "GET", paper.oa_html_url, max_attempts=2)
-                    content_type = resp.headers.get("content-type", "").lower()
-                    if "html" in content_type:
+                    else:
+                        if "html" not in content_type and "<html" not in resp.text[:400].lower():
+                            last_failure = "parse failed"
+                            continue
                         text = extract_text_from_html(resp.text)
-                        if len(text) > len(paper.abstract) + 450:
-                            return text, paper.oa_html_url
-                except Exception as exc:
-                    logger.debug("OA HTML fetch failed for %s: %s", paper.oa_html_url, exc)
 
-        return None, None
+                    if len(text) > len(paper.abstract) + min_delta:
+                        return text, url, None
+                    last_failure = "parse failed"
+                except Exception as exc:
+                    logger.debug("Full-text parse failed (%s) for %s: %s", kind, url, exc)
+                    last_failure = "parse failed"
+
+        return None, None, last_failure
+
+    async def fetch_full_text(self, paper: CandidatePaper) -> Tuple[Optional[str], Optional[str]]:
+        """Backward-compatible wrapper returning (full_text, full_text_url)."""
+        text, url, _ = await self.fetch_full_text_with_reason(paper)
+        return text, url
 
 
 def deduplicate_candidates(papers: List[CandidatePaper]) -> List[CandidatePaper]:

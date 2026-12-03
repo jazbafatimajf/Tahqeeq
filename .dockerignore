@@ -1,0 +1,30 @@
+# Secrets & local key files
+.env
+.env.*
+!backend/.env.example
+!frontend/.env.example
+firebase-key.json
+*firebase-adminsdk*.json
+service-account*.json
+serviceAccountKey*.json
+research-verifier-*.json
+
+# Virtual environments, dependencies & build artifacts
+.venv
+backend/.venv
+node_modules
+frontend/node_modules
+frontend/dist
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+backend/.pytest_cache
+.local_firestore_cache.json
+backend/.local_firestore_cache.json
+
+# VCS & deployment metadata
+.git
+.gitignore
+.vercel

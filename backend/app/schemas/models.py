@@ -10,8 +10,8 @@ from pydantic import BaseModel, Field
 
 ModeType = Literal["research", "verify_claim"]
 DepthType = Literal["quick", "deep"]
-StanceType = Literal["Support", "Conflict", "Unrelated"]
-RelevanceType = Literal["Directly relevant", "Partly relevant", "Off-topic"]
+StanceType = Literal["Support", "Conflict", "Unrelated", "unclear"]
+RelevanceType = Literal["Directly relevant", "Partly relevant", "Off-topic", "unclear"]
 SourceType = Literal["openalex", "arxiv", "europe_pmc"]
 TextSourceType = Literal["full_text", "abstract_only"]
 
@@ -82,7 +82,7 @@ class AnalyzedPaper(BaseModel):
     source: SourceType
     text_source: TextSourceType
     full_text_url: Optional[str] = None
-    relevance: Literal["Directly relevant", "Partly relevant"]
+    relevance: Literal["Directly relevant", "Partly relevant", "unclear"]
     relevance_reason: str
     stance: StanceType
     one_line_reason: str
@@ -128,12 +128,43 @@ class SearchRequest(BaseModel):
     bypass_cache: bool = False
 
 
+class ClaimParts(BaseModel):
+    """Decomposed components of a claim used to build academic search queries."""
+
+    subject: str = ""
+    intervention_or_factor: str = ""
+    outcome: str = ""
+    search_query: str = ""
+
+
+class PaperTraceRow(BaseModel):
+    """Per-paper audit row recorded for every candidate screened in a search."""
+
+    paper_id: str
+    title: str
+    year: Optional[int] = None
+    doi: Optional[str] = None
+    source: SourceType
+    relevance_verdict: RelevanceType
+    relevance_reason: str
+    text_used: Literal["full text", "abstract only"]
+    full_text_failure_reason: Optional[str] = None
+    extracted_claim: Optional[str] = None
+    study_type: Optional[str] = None
+    sample_size: Optional[str] = None
+    quote_verification_result: Literal["verified", "unverified", "skipped"]
+    quote_verification_reason: str
+    final_label: str
+    final_reason: str
+
+
 class VerdictCounts(BaseModel):
     """Aggregate stance counts across analyzed papers."""
 
     support: int = 0
     conflict: int = 0
     unrelated: int = 0
+    unclear: int = 0
 
 
 class PaperUrduTranslation(BaseModel):
@@ -177,6 +208,8 @@ class SearchResult(BaseModel):
     analyzed_count: int
     full_text_coverage_text: str
     papers: List[AnalyzedPaper] = Field(default_factory=list)
+    trace: List[PaperTraceRow] = Field(default_factory=list)
+    claim_parts: Optional[ClaimParts] = None
     search_iterations: List[SearchIterationLog] = Field(default_factory=list)
     urdu_translation: Optional[UrduTranslationBundle] = None
     from_cache: bool = False

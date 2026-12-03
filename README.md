@@ -1,3 +1,11 @@
+---
+title: Tahqeeq Research Verifier
+colorFrom: green
+colorTo: gray
+sdk: docker
+app_port: 7860
+---
+
 # Tahqeeq · Bilingual Research & Claim Verifier (Urdu & English)
 
 Full-stack academic research and claim verification application supporting **Urdu** and **English** text/voice input, multi-source paper retrieval (**OpenAlex**, **arXiv**, **Europe PMC**), **Google Gemini** (`google-genai`), and **Firebase Firestore** caching.
@@ -125,3 +133,30 @@ npm run dev
 ```
 
 Open `http://localhost:5173`. Vite proxies `/api/*` requests to `http://127.0.0.1:8000`.
+
+---
+
+## Deploying to Hugging Face Spaces (Free Docker SDK)
+
+This repository includes a root `Dockerfile` configured for **Hugging Face Spaces (Docker SDK)** on port `7860`:
+
+1. Create a new Space on Hugging Face (`sdk: Docker`, CPU Basic free tier).
+2. In Space **Settings → Variables and secrets**, add:
+   - `GEMINI_API_KEY` (required secret)
+   - `OPENALEX_API_KEY` (optional secret for higher OpenAlex rate limits)
+   - Optional: `FIREBASE_CREDENTIALS_JSON` if you want persistent Firestore caching (otherwise it safely falls back to `/tmp/.local_firestore_cache.json` because `ALLOW_LOCAL_CACHE_FALLBACK=true` by default).
+3. Push this repository to your Space remote (`git push space main`).
+
+## Deploying to Google Cloud Run (Optional)
+
+The same `Dockerfile` respects Cloud Run's injected `PORT` env var (defaulting to `7860` locally / on HF Spaces):
+
+```bash
+gcloud run deploy tahqeeq \
+  --source . \
+  --region us-central1 \
+  --allow-unauthenticated \
+  --cpu-throttling \
+  --max-instances 1 \
+  --timeout 360
+```

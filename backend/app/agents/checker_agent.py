@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Awaitable, Callable, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from app.config import Settings
 from app.schemas.models import (
@@ -13,6 +13,7 @@ from app.schemas.models import (
     CandidatePaper,
     DepthType,
     ModeType,
+    PaperTraceRow,
     StanceType,
     VerifiedQuote,
 )
@@ -184,28 +185,326 @@ class CheckerAgent:
         candidates: List[CandidatePaper],
         on_progress: PaperProgressCallback = None,
     ) -> List[AnalyzedPaper]:
-        """Screen and analyze candidate papers concurrently with bounded per-paper verification loops."""
+        """Screen all candidates and return analyzed papers."""
+        analyzed, _ = await self.analyze_candidates_with_trace(
+            query=query,
+            mode=mode,
+            depth=depth,
+            candidates=candidates,
+            on_progress=on_progress,
+        )
+        return analyzed
+
+    async def analyze_candidates_with_trace(
+        self,
+        *,
+        query: str,
+        mode: ModeType,
+        depth: DepthType,
+        candidates: List[CandidatePaper],
+        on_progress: PaperProgressCallback = None,
+    ) -> Tuple[List[AnalyzedPaper], List[PaperTraceRow]]:
+        """Screen all candidates in ONE relevance call and return (analyzed_papers, per_paper_trace)."""
         if not candidates:
-            return []
+            return [], []
 
         target_max = (
             self.settings.max_papers_deep
             if depth == "deep"
             else self.settings.max_papers_analyzed
         )
-        pool = (
-            candidates[: target_max + 2]
-            if depth == "deep"
-            else candidates
-        )
+        pool = candidates[: target_max + 2] if depth == "deep" else candidates
 
-        sem = asyncio.Semaphore(5 if depth == "deep" else 4)
+        # Compatibility fallback for unit-test stubs that only implement single-paper methods
+        if not (
+            hasattr(self.gemini, "score_papers_relevance_batch")
+            and hasattr(self.gemini, "extract_papers_evidence_batch")
+        ):
+            return await self._analyze_candidates_sequential_fallback(
+                query=query,
+                mode=mode,
+                depth=depth,
+                pool=pool,
+                target_max=target_max,
+                on_progress=on_progress,
+            )
+
+        # Step 1: ONE Gemini call for relevance across all candidate abstracts
+        scores_map = await self.gemini.score_papers_relevance_batch(
+            query=query, candidates=pool
+        )
+        if not isinstance(scores_map, dict):
+            scores_map = {}
+
+        trace_by_id: Dict[str, PaperTraceRow] = {}
+        relevant_candidates: List[Tuple[CandidatePaper, str, str]] = []
+
+        for c in pool:
+            rel_info = scores_map.get(c.paper_id)
+            if not isinstance(rel_info, dict):
+                rel_info = {}
+            rel = str(rel_info.get("relevance") or "unclear")
+            reason = str(rel_info.get("relevance_reason") or "Addresses aspects of the query.").strip()
+
+            if rel == "Off-topic":
+                trace_by_id[c.paper_id] = PaperTraceRow(
+                    paper_id=c.paper_id,
+                    title=c.title,
+                    year=c.year,
+                    doi=c.doi,
+                    source=c.source,
+                    relevance_verdict="Off-topic",
+                    relevance_reason=reason,
+                    text_used="abstract only",
+                    full_text_failure_reason=None,
+                    extracted_claim=None,
+                    study_type=None,
+                    sample_size=None,
+                    quote_verification_result="skipped",
+                    quote_verification_reason="Dropped at relevance screening (off-topic).",
+                    final_label="Off-topic",
+                    final_reason=reason,
+                )
+                continue
+
+            if rel == "unclear":
+                trace_by_id[c.paper_id] = PaperTraceRow(
+                    paper_id=c.paper_id,
+                    title=c.title,
+                    year=c.year,
+                    doi=c.doi,
+                    source=c.source,
+                    relevance_verdict="unclear",
+                    relevance_reason=reason,
+                    text_used="abstract only",
+                    full_text_failure_reason=None,
+                    extracted_claim=None,
+                    study_type=None,
+                    sample_size=None,
+                    quote_verification_result="skipped",
+                    quote_verification_reason="Relevance response was malformed; marked unclear.",
+                    final_label="unclear",
+                    final_reason=reason,
+                )
+                continue
+
+            relevant_candidates.append((c, rel, reason))
+
+        relevant_candidates.sort(
+            key=lambda item: (0 if item[1] == "Directly relevant" else 1, -(item[0].year or 0))
+        )
+        kept_entries = relevant_candidates[:target_max]
+        skipped_entries = relevant_candidates[target_max:]
+
+        for cand, rel, rel_reason in skipped_entries:
+            trace_by_id[cand.paper_id] = PaperTraceRow(
+                paper_id=cand.paper_id,
+                title=cand.title,
+                year=cand.year,
+                doi=cand.doi,
+                source=cand.source,
+                relevance_verdict=rel,  # type: ignore[arg-type]
+                relevance_reason=rel_reason,
+                text_used="abstract only",
+                full_text_failure_reason=None,
+                extracted_claim=None,
+                study_type=None,
+                sample_size=None,
+                quote_verification_result="skipped",
+                quote_verification_reason=f"Skipped (exceeded max {target_max} analyzed papers).",
+                final_label="Unrelated",
+                final_reason=f"Not analyzed (exceeded max {target_max} paper cap).",
+            )
+
+        if not kept_entries:
+            ordered_trace = [trace_by_id[c.paper_id] for c in pool if c.paper_id in trace_by_id]
+            return [], ordered_trace
+
+        total = len(kept_entries)
+        if on_progress:
+            await on_progress(0, total, f"Screened {len(pool)} papers; preparing {total} relevant papers...")
+
+        # Step 2: Acquire text (Abstract only in Quick mode; open-access full text in Deep mode)
+        paper_texts: Dict[str, Tuple[str, str, str, Optional[str], Optional[str]]] = {}
+        for idx, (cand, _, _) in enumerate(kept_entries, start=1):
+            analysis_text = cand.abstract
+            text_source = "abstract_only"
+            matched_in = "abstract"
+            full_text_url: Optional[str] = None
+            ft_failure: Optional[str] = None
+
+            if depth == "deep":
+                try:
+                    if hasattr(self.paper_sources, "fetch_full_text_with_reason"):
+                        fetched_text, fetched_url, ft_failure = await asyncio.wait_for(
+                            self.paper_sources.fetch_full_text_with_reason(cand),
+                            timeout=min(self.settings.fulltext_timeout_seconds, 14.0),
+                        )
+                    else:
+                        fetched_text, fetched_url = await asyncio.wait_for(
+                            self.paper_sources.fetch_full_text(cand),
+                            timeout=min(self.settings.fulltext_timeout_seconds, 14.0),
+                        )
+                        if not fetched_text:
+                            ft_failure = "no open-access link"
+                except asyncio.TimeoutError:
+                    fetched_text, fetched_url, ft_failure = None, None, "timeout"
+
+                if fetched_text:
+                    analysis_text = fetched_text
+                    text_source = "full_text"
+                    matched_in = "full_text"
+                    full_text_url = fetched_url
+                    ft_failure = None
+
+            paper_texts[cand.paper_id] = (
+                analysis_text,
+                text_source,
+                matched_in,
+                full_text_url,
+                ft_failure,
+            )
+            if on_progress and depth == "deep":
+                await on_progress(idx, total, f"Retrieved text ({idx}/{total}): {cand.title[:65]}")
+
+        # Step 3 & 4: ONE batched Gemini call for claims & quotes (+ batched retries only for unverified quotes)
+        max_attempts = min(max(self.settings.max_checker_retries, 1), 3)
+        remaining_ids = [cand.paper_id for cand, _, _ in kept_entries]
+        entry_by_id = {cand.paper_id: (cand, rel, rel_reason) for cand, rel, rel_reason in kept_entries}
+        failed_quotes_by_id: Dict[str, List[str]] = {}
+        extracted_by_id: Dict[str, Dict[str, Any]] = {}
+        verified_by_id: Dict[str, List[VerifiedQuote]] = {}
+        retries_by_id: Dict[str, int] = {pid: 0 for pid in remaining_ids}
+
+        retries = 0
+        while remaining_ids and retries < max_attempts:
+            batch_items = [
+                {
+                    "paper_id": pid,
+                    "title": entry_by_id[pid][0].title,
+                    "paper_text": paper_texts[pid][0],
+                    "previous_failed_quotes": failed_quotes_by_id.get(pid),
+                }
+                for pid in remaining_ids
+            ]
+            batch_results = await self.gemini.extract_papers_evidence_batch(
+                query=query, mode=mode, items=batch_items
+            )
+            if not isinstance(batch_results, dict):
+                batch_results = {}
+
+            next_remaining: List[str] = []
+            for pid in remaining_ids:
+                analysis_text, _, matched_in, _, _ = paper_texts[pid]
+                extracted = batch_results.get(pid)
+                if not isinstance(extracted, dict):
+                    extracted = {}
+                extracted_by_id[pid] = extracted
+                retries_by_id[pid] = retries
+
+                if extracted.get("_malformed"):
+                    verified_by_id[pid] = []
+                    continue
+
+                v_quotes, current_failed = self._verify_raw_quotes(
+                    extracted.get("quotes") or [], analysis_text, matched_in, retries
+                )
+                verified_by_id[pid] = v_quotes
+                has_verified = any(q.verified for q in v_quotes)
+                if not (has_verified and not current_failed):
+                    failed_quotes_by_id[pid] = current_failed or ["No verbatim quote provided"]
+                    next_remaining.append(pid)
+
+            remaining_ids = next_remaining
+            if not remaining_ids or retries + 1 >= max_attempts:
+                break
+            retries += 1
+
+        analyzed_list: List[AnalyzedPaper] = []
+        for cand, rel, rel_reason in kept_entries:
+            pid = cand.paper_id
+            analysis_text, text_source, matched_in, full_text_url, ft_failure = paper_texts[pid]
+            extracted = extracted_by_id.get(pid) or {}
+            v_quotes = verified_by_id.get(pid) or []
+            retries_used = retries_by_id.get(pid, 0)
+
+            analyzed = self._assemble_analyzed_paper(
+                candidate=cand,
+                relevance=rel,
+                relevance_reason=rel_reason,
+                analysis_text=analysis_text,
+                text_source=text_source,
+                matched_in=matched_in,
+                full_text_url=full_text_url,
+                extracted=extracted,
+                verified_quotes=v_quotes,
+                retries=retries_used,
+            )
+            analyzed_list.append(analyzed)
+
+            any_verified = any(q.verified for q in analyzed.quotes)
+            text_label = "full text" if text_source == "full_text" else "abstract only"
+            if extracted.get("_malformed") or analyzed.stance == "unclear":
+                q_res = "unverified"
+                q_reason = "Model response malformed; marked unclear."
+            elif any_verified:
+                q_res = "verified"
+                retry_note = f" after {retries_used} retry(s)" if retries_used else ""
+                q_reason = f"Exact/fuzzy verbatim match in {text_label}{retry_note}."
+            else:
+                q_res = "unverified"
+                q_reason = f"Quote not found verbatim in {text_label} after {retries_used + 1} attempt(s)."
+
+            trace_by_id[pid] = PaperTraceRow(
+                paper_id=pid,
+                title=cand.title,
+                year=cand.year,
+                doi=cand.doi,
+                source=cand.source,
+                relevance_verdict=rel,  # type: ignore[arg-type]
+                relevance_reason=rel_reason,
+                text_used=text_label,  # type: ignore[arg-type]
+                full_text_failure_reason=ft_failure,
+                extracted_claim=analyzed.main_claim or None,
+                study_type=analyzed.study_type,
+                sample_size=analyzed.sample_size,
+                quote_verification_result=q_res,  # type: ignore[arg-type]
+                quote_verification_reason=q_reason,
+                final_label=analyzed.stance,
+                final_reason=analyzed.one_line_reason,
+            )
+
+        if on_progress:
+            await on_progress(total, total, f"Verified claims & quotes for {total} papers.")
+
+        analyzed_list.sort(
+            key=lambda p: (
+                0 if p.relevance == "Directly relevant" else 1,
+                0 if p.text_source == "full_text" else 1,
+                -(p.year or 0),
+            )
+        )
+        ordered_trace = [trace_by_id[c.paper_id] for c in pool if c.paper_id in trace_by_id]
+        return analyzed_list[:target_max], ordered_trace
+
+    async def _analyze_candidates_sequential_fallback(
+        self,
+        *,
+        query: str,
+        mode: ModeType,
+        depth: DepthType,
+        pool: List[CandidatePaper],
+        target_max: int,
+        on_progress: PaperProgressCallback = None,
+    ) -> Tuple[List[AnalyzedPaper], List[PaperTraceRow]]:
+        """Sequential (concurrency=1) fallback used when single-paper stubs are injected."""
+        sem = asyncio.Semaphore(1)
         total = len(pool)
         completed = 0
-        lock = asyncio.Lock()
+        kept: List[AnalyzedPaper] = []
+        trace_rows: List[PaperTraceRow] = []
 
-        async def process_one(candidate: CandidatePaper) -> Optional[AnalyzedPaper]:
-            nonlocal completed
+        for candidate in pool:
             async with sem:
                 try:
                     analyzed = await self._analyze_single_paper(
@@ -214,21 +513,64 @@ class CheckerAgent:
                 except Exception as exc:
                     logger.warning("Checker failed for paper %s: %s", candidate.paper_id, exc)
                     analyzed = None
-
-                async with lock:
-                    completed += 1
-                    if on_progress:
-                        status_msg = (
-                            f"Analyzed {completed}/{total}: {candidate.title[:70]}"
-                            if analyzed
-                            else f"Screened {completed}/{total}: {candidate.title[:70]}"
+                if analyzed is not None:
+                    kept.append(analyzed)
+                    any_verified = any(q.verified for q in analyzed.quotes)
+                    text_label = "full text" if analyzed.text_source == "full_text" else "abstract only"
+                    trace_rows.append(
+                        PaperTraceRow(
+                            paper_id=analyzed.paper_id,
+                            title=analyzed.title,
+                            year=analyzed.year,
+                            doi=analyzed.doi,
+                            source=analyzed.source,
+                            relevance_verdict=analyzed.relevance,
+                            relevance_reason=analyzed.relevance_reason,
+                            text_used=text_label,  # type: ignore[arg-type]
+                            full_text_failure_reason=None,
+                            extracted_claim=analyzed.main_claim or None,
+                            study_type=analyzed.study_type,
+                            sample_size=analyzed.sample_size,
+                            quote_verification_result="verified" if any_verified else "unverified",
+                            quote_verification_reason=(
+                                f"Matched verbatim in {text_label}."
+                                if any_verified
+                                else f"No verbatim match in {text_label}."
+                            ),
+                            final_label=analyzed.stance,
+                            final_reason=analyzed.one_line_reason,
                         )
-                        await on_progress(completed, total, status_msg)
-                return analyzed
+                    )
+                else:
+                    trace_rows.append(
+                        PaperTraceRow(
+                            paper_id=candidate.paper_id,
+                            title=candidate.title,
+                            year=candidate.year,
+                            doi=candidate.doi,
+                            source=candidate.source,
+                            relevance_verdict="Off-topic",
+                            relevance_reason="Filtered out during screening.",
+                            text_used="abstract only",
+                            full_text_failure_reason=None,
+                            extracted_claim=None,
+                            study_type=None,
+                            sample_size=None,
+                            quote_verification_result="skipped",
+                            quote_verification_reason="Dropped at relevance screening.",
+                            final_label="Off-topic",
+                            final_reason="Filtered out during screening.",
+                        )
+                    )
+                completed += 1
+                if on_progress:
+                    status_msg = (
+                        f"Analyzed {completed}/{total}: {candidate.title[:70]}"
+                        if analyzed
+                        else f"Screened {completed}/{total}: {candidate.title[:70]}"
+                    )
+                    await on_progress(completed, total, status_msg)
 
-        results = await asyncio.gather(*(process_one(c) for c in pool))
-        kept = [r for r in results if r is not None]
-        # Prefer Directly relevant papers and Full text papers first
         kept.sort(
             key=lambda p: (
                 0 if p.relevance == "Directly relevant" else 1,
@@ -236,7 +578,130 @@ class CheckerAgent:
                 -(p.year or 0),
             )
         )
-        return kept[:target_max]
+        return kept[:target_max], trace_rows
+
+    @staticmethod
+    def _verify_raw_quotes(
+        raw_quotes_input: Any,
+        analysis_text: str,
+        matched_in: str,
+        retries: int,
+    ) -> Tuple[List[VerifiedQuote], List[str]]:
+        if isinstance(raw_quotes_input, str):
+            raw_list = [raw_quotes_input]
+        elif isinstance(raw_quotes_input, list):
+            raw_list = raw_quotes_input
+        else:
+            raw_list = []
+        raw_quotes = [str(q).strip() for q in raw_list if str(q).strip()]
+        current_quotes: List[VerifiedQuote] = []
+        current_failed: List[str] = []
+
+        for raw_q in raw_quotes[:2]:
+            is_ok, start, end, matched_txt = verify_quote_in_text(raw_q, analysis_text)
+            if is_ok:
+                current_quotes.append(
+                    VerifiedQuote(
+                        text=matched_txt,
+                        verified=True,
+                        status="verified",
+                        match_start=start,
+                        match_end=end,
+                        matched_in=matched_in,  # type: ignore[arg-type]
+                        retries_used=retries,
+                    )
+                )
+            else:
+                current_failed.append(raw_q)
+                current_quotes.append(
+                    VerifiedQuote(
+                        text=raw_q,
+                        verified=False,
+                        status="unverified",
+                        match_start=None,
+                        match_end=None,
+                        matched_in=None,
+                        retries_used=retries,
+                    )
+                )
+        return current_quotes, current_failed
+
+    @staticmethod
+    def _assemble_analyzed_paper(
+        *,
+        candidate: CandidatePaper,
+        relevance: str,
+        relevance_reason: str,
+        analysis_text: str,
+        text_source: str,
+        matched_in: str,
+        full_text_url: Optional[str],
+        extracted: Dict[str, Any],
+        verified_quotes: List[VerifiedQuote],
+        retries: int,
+    ) -> AnalyzedPaper:
+        any_verified = any(q.verified for q in verified_quotes)
+        if any_verified:
+            final_quotes = [q for q in verified_quotes if q.verified]
+        else:
+            final_quotes = [
+                VerifiedQuote(
+                    text="",
+                    verified=False,
+                    status="unverified",
+                    match_start=None,
+                    match_end=None,
+                    matched_in=None,
+                    retries_used=retries,
+                )
+            ]
+
+        excerpt, final_quotes = build_text_excerpt(analysis_text, final_quotes, matched_in)
+
+        stance_raw = str(extracted.get("stance") or "Unrelated").strip()
+        stance: StanceType = (
+            stance_raw
+            if stance_raw in {"Support", "Conflict", "Unrelated", "unclear"}
+            else "Unrelated"
+        )  # type: ignore[assignment]
+
+        study_type = extracted.get("study_type")
+        if isinstance(study_type, str):
+            study_type = study_type.strip() or None
+            if study_type and study_type.lower() in {"null", "none", "n/a", "not stated"}:
+                study_type = None
+        else:
+            study_type = None
+
+        sample_size = extracted.get("sample_size")
+        if isinstance(sample_size, str):
+            sample_size = sample_size.strip() or None
+            if sample_size and sample_size.lower() in {"null", "none", "n/a", "not stated"}:
+                sample_size = None
+        else:
+            sample_size = None
+
+        return AnalyzedPaper(
+            paper_id=candidate.paper_id,
+            title=candidate.title,
+            authors=candidate.authors,
+            year=candidate.year,
+            doi=candidate.doi,
+            url=candidate.url,
+            source=candidate.source,
+            text_source=text_source,  # type: ignore[arg-type]
+            full_text_url=full_text_url,
+            relevance=relevance,  # type: ignore[arg-type]
+            relevance_reason=relevance_reason,
+            stance=stance,
+            one_line_reason=str(extracted.get("one_line_reason") or relevance_reason).strip(),
+            main_claim=str(extracted.get("main_claim") or "").strip(),
+            study_type=study_type,
+            sample_size=sample_size,
+            text_excerpt=excerpt,
+            quotes=final_quotes,
+            checker_retries=retries,
+        )
 
     async def _analyze_single_paper(
         self,
@@ -292,109 +757,27 @@ class CheckerAgent:
                 previous_failed_quotes=failed_quotes,
             )
 
-            raw_quotes = [str(q).strip() for q in (extracted.get("quotes") or []) if str(q).strip()]
-            current_quotes: List[VerifiedQuote] = []
-            current_failed: List[str] = []
-
-            for raw_q in raw_quotes[:2]:
-                is_ok, start, end, matched_txt = verify_quote_in_text(raw_q, analysis_text)
-                if is_ok:
-                    current_quotes.append(
-                        VerifiedQuote(
-                            text=matched_txt,
-                            verified=True,
-                            status="verified",
-                            match_start=start,
-                            match_end=end,
-                            matched_in=matched_in,  # type: ignore[arg-type]
-                            retries_used=retries,
-                        )
-                    )
-                else:
-                    current_failed.append(raw_q)
-                    current_quotes.append(
-                        VerifiedQuote(
-                            text=raw_q,
-                            verified=False,
-                            status="unverified",
-                            match_start=None,
-                            match_end=None,
-                            matched_in=None,
-                            retries_used=retries,
-                        )
-                    )
-
-            verified_quotes = current_quotes
-            has_verified = any(q.verified for q in current_quotes)
+            verified_quotes, current_failed = self._verify_raw_quotes(
+                extracted.get("quotes") or [], analysis_text, matched_in, retries
+            )
+            has_verified = any(q.verified for q in verified_quotes)
             all_verified = has_verified and not current_failed
 
-            # Decision branch: exit if all extracted quotes verified verbatim, else retry up to max_attempts
-            if all_verified:
-                break
-            if retries + 1 >= max_attempts:
+            if all_verified or retries + 1 >= max_attempts:
                 break
 
             failed_quotes = current_failed or ["No verbatim quote provided"]
             retries += 1
 
-        # Hide unverified quote text if verified quotes exist; if none verified, keep explicit unverified status
-        any_verified = any(q.verified for q in verified_quotes)
-        if any_verified:
-            final_quotes = [q for q in verified_quotes if q.verified]
-        else:
-            final_quotes = [
-                VerifiedQuote(
-                    text="",
-                    verified=False,
-                    status="unverified",
-                    match_start=None,
-                    match_end=None,
-                    matched_in=None,
-                    retries_used=retries,
-                )
-            ]
-
-        excerpt, final_quotes = build_text_excerpt(analysis_text, final_quotes, matched_in)
-
-        stance_raw = str(extracted.get("stance") or "Unrelated").strip()
-        stance: StanceType = (
-            stance_raw if stance_raw in {"Support", "Conflict", "Unrelated"} else "Unrelated"
-        )  # type: ignore[assignment]
-
-        study_type = extracted.get("study_type")
-        if isinstance(study_type, str):
-            study_type = study_type.strip() or None
-            if study_type and study_type.lower() in {"null", "none", "n/a", "not stated"}:
-                study_type = None
-        else:
-            study_type = None
-
-        sample_size = extracted.get("sample_size")
-        if isinstance(sample_size, str):
-            sample_size = sample_size.strip() or None
-            if sample_size and sample_size.lower() in {"null", "none", "n/a", "not stated"}:
-                sample_size = None
-        else:
-            sample_size = None
-
-        return AnalyzedPaper(
-            paper_id=candidate.paper_id,
-            title=candidate.title,
-            authors=candidate.authors,
-            year=candidate.year,
-            doi=candidate.doi,
-            url=candidate.url,
-            source=candidate.source,
-            text_source=text_source,  # type: ignore[arg-type]
-            full_text_url=full_text_url,
-            relevance=relevance,  # type: ignore[arg-type]
+        return self._assemble_analyzed_paper(
+            candidate=candidate,
+            relevance=relevance,
             relevance_reason=relevance_reason,
-            stance=stance,
-            one_line_reason=str(extracted.get("one_line_reason") or relevance_reason).strip(),
-            main_claim=str(extracted.get("main_claim") or "").strip(),
-            study_type=study_type,
-            sample_size=sample_size,
-            text_excerpt=excerpt,
-            quotes=final_quotes,
-            checker_retries=retries,
+            analysis_text=analysis_text,
+            text_source=text_source,
+            matched_in=matched_in,
+            full_text_url=full_text_url,
+            extracted=extracted,
+            verified_quotes=verified_quotes,
+            retries=retries,
         )

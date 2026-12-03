@@ -15,7 +15,9 @@ from app.agents.search_agent import SearchAgent
 from app.config import Settings, get_settings
 from app.schemas.models import (
     AnalyzedPaper,
+    ClaimParts,
     ModeType,
+    PaperTraceRow,
     ProgressEvent,
     SearchRequest,
     SearchResult,
@@ -68,12 +70,15 @@ def get_paper_sources(
 
 
 def compute_counts(papers: List[AnalyzedPaper]) -> tuple[VerdictCounts, str, int, int, str]:
-    """Compute aggregate Support/Conflict/Unrelated counts and full-text coverage text."""
+    """Compute aggregate Support/Conflict/Unrelated/unclear counts and full-text coverage text."""
     support = sum(1 for p in papers if p.stance == "Support")
     conflict = sum(1 for p in papers if p.stance == "Conflict")
     unrelated = sum(1 for p in papers if p.stance == "Unrelated")
-    counts = VerdictCounts(support=support, conflict=conflict, unrelated=unrelated)
+    unclear = sum(1 for p in papers if p.stance == "unclear")
+    counts = VerdictCounts(support=support, conflict=conflict, unrelated=unrelated, unclear=unclear)
     verdict_summary = f"{support} support, {conflict} conflict, {unrelated} unrelated"
+    if unclear:
+        verdict_summary += f", {unclear} unclear"
 
     analyzed_count = len(papers)
     full_text_count = sum(1 for p in papers if p.text_source == "full_text")
@@ -121,6 +126,14 @@ async def execute_pipeline(
             detail="GEMINI_API_KEY is not configured in backend/.env. Cannot analyze new queries.",
         )
 
+    # 0. In Check a Claim mode, decompose claim into (subject, intervention/factor, outcome)
+    claim_parts: Optional[ClaimParts] = None
+    search_query = payload.query
+    if mode == "verify_claim" and hasattr(gemini_svc, "decompose_claim"):
+        claim_parts = await gemini_svc.decompose_claim(payload.query)
+        if claim_parts.search_query.strip():
+            search_query = claim_parts.search_query.strip()
+
     # 1. Bounded Search Agent Loop (max 3 iterations)
     search_agent = SearchAgent(settings, paper_sources, gemini_svc)
 
@@ -138,7 +151,7 @@ async def execute_pipeline(
             )
 
     candidates, search_logs = await search_agent.run(
-        payload.query, on_progress=on_search_progress
+        search_query, on_progress=on_search_progress
     )
 
     # 2. Bounded Checker Agent Loop (max 3 retries per paper)
@@ -170,7 +183,7 @@ async def execute_pipeline(
                 )
             )
 
-    analyzed_papers = await checker_agent.analyze_candidates(
+    analyzed_papers, trace_rows = await checker_agent.analyze_candidates_with_trace(
         query=payload.query,
         mode=mode,
         depth=payload.depth,
@@ -193,16 +206,23 @@ async def execute_pipeline(
     synthesis = await gemini_svc.synthesize_and_compare(
         query=payload.query, mode=mode, papers=analyzed_papers
     )
+    if not isinstance(synthesis, dict):
+        synthesis = {}
     if mode == "research":
-        updates = synthesis.get("paper_updates") or {}
-        for paper in analyzed_papers:
-            upd = updates.get(paper.paper_id)
-            if isinstance(upd, dict):
-                stance = upd.get("stance")
-                if stance in {"Support", "Conflict", "Unrelated"}:
-                    paper.stance = stance  # type: ignore[assignment]
-                if upd.get("one_line_reason"):
-                    paper.one_line_reason = str(upd["one_line_reason"]).strip()
+        updates = synthesis.get("paper_updates")
+        if isinstance(updates, dict):
+            trace_by_pid = {row.paper_id: row for row in trace_rows}
+            for paper in analyzed_papers:
+                upd = updates.get(paper.paper_id)
+                if isinstance(upd, dict):
+                    stance = upd.get("stance")
+                    if stance in {"Support", "Conflict", "Unrelated"}:
+                        paper.stance = stance  # type: ignore[assignment]
+                    if upd.get("one_line_reason"):
+                        paper.one_line_reason = str(upd["one_line_reason"]).strip()
+                    if paper.paper_id in trace_by_pid:
+                        trace_by_pid[paper.paper_id].final_label = paper.stance
+                        trace_by_pid[paper.paper_id].final_reason = paper.one_line_reason
 
     counts, verdict_summary, full_text_count, analyzed_count, coverage_text = compute_counts(
         analyzed_papers
@@ -226,6 +246,8 @@ async def execute_pipeline(
         analyzed_count=analyzed_count,
         full_text_coverage_text=coverage_text,
         papers=analyzed_papers,
+        trace=trace_rows,
+        claim_parts=claim_parts,
         search_iterations=search_logs,
         from_cache=False,
     )
@@ -420,7 +442,11 @@ def _stream_response(
         task = asyncio.create_task(runner())
         try:
             while True:
-                item = await queue.get()
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
                 if item is None:
                     break
                 yield f"data: {json.dumps(item.model_dump(mode='json'), ensure_ascii=False)}\n\n"
@@ -428,7 +454,15 @@ def _stream_response(
             if not task.done():
                 task.cancel()
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 @router.post("/research/stream")

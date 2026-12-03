@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -44,15 +45,22 @@ class FirestoreService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._db: Optional[Any] = None
-        if os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"):
+        default_dir = Path(__file__).resolve().parents[2]
+        in_managed_container = any(
+            os.environ.get(var) for var in ("VERCEL", "VERCEL_ENV", "K_SERVICE", "SPACE_ID")
+        )
+        if in_managed_container:
             self._local_cache_path = Path("/tmp/.local_firestore_cache.json")
+        elif not os.access(default_dir, os.W_OK):
+            self._local_cache_path = Path(tempfile.gettempdir()) / ".local_firestore_cache.json"
         else:
-            self._local_cache_path = Path(__file__).resolve().parents[2] / ".local_firestore_cache.json"
+            self._local_cache_path = default_dir / ".local_firestore_cache.json"
         self.storage_mode: str = "uninitialized"
         self._init_backend()
 
     def _init_backend(self) -> None:
-        """Initialize Firebase Admin Firestore client, or fall back locally if allowed and unconfigured."""
+        """Initialize Firebase Admin Firestore client, or fall back to ADC / local JSON cache."""
+        created_app = None
         try:
             if not firebase_admin._apps:
                 cred = None
@@ -71,25 +79,28 @@ class FirestoreService:
                         cred = credentials.Certificate(str(cred_path))
                     else:
                         raise FileNotFoundError(f"Firebase credentials file not found: {cred_path}")
-                elif os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or os.environ.get(
-                    "FIRESTORE_EMULATOR_HOST"
-                ):
+                else:
+                    # Fall back to Google Application Default Credentials (Cloud Run service account / GCE metadata)
                     cred = credentials.ApplicationDefault()
 
-                if cred is not None:
-                    options = {}
-                    if self.settings.firestore_project_id:
-                        options["projectId"] = self.settings.firestore_project_id
-                    firebase_admin.initialize_app(cred, options or None)
-                    self._db = firestore.client()
-                    self.storage_mode = "firestore"
-                    logger.info("Connected to Google Cloud Firestore via Firebase Admin SDK.")
-                    return
+                options = {}
+                if self.settings.firestore_project_id:
+                    options["projectId"] = self.settings.firestore_project_id
+                created_app = firebase_admin.initialize_app(cred, options or None)
+                self._db = firestore.client()
+                self.storage_mode = "firestore"
+                logger.info("Connected to Google Cloud Firestore via Firebase Admin SDK.")
+                return
             else:
                 self._db = firestore.client()
                 self.storage_mode = "firestore"
                 return
         except Exception as exc:
+            if created_app is not None:
+                try:
+                    firebase_admin.delete_app(created_app)
+                except Exception:
+                    pass
             if not self.settings.allow_local_cache_fallback:
                 raise
             logger.warning("Firestore initialization failed (%s); using local JSON fallback.", exc)
@@ -122,6 +133,7 @@ class FirestoreService:
             return {"searches": {}, "papers": {}, "showcase_queries": {}}
 
     def _write_local_store(self, data: Dict[str, Dict[str, Any]]) -> None:
+        self._local_cache_path.parent.mkdir(parents=True, exist_ok=True)
         self._local_cache_path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
         )

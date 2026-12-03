@@ -1,9 +1,24 @@
 """Application configuration loaded from environment variables."""
 
 from functools import lru_cache
+from pathlib import Path
 from typing import List, Optional
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_gemini_model_from_example() -> str:
+    """Read default GEMINI_MODEL from backend/.env.example so no model name is hardcoded."""
+    example_path = Path(__file__).resolve().parents[1] / ".env.example"
+    if example_path.exists():
+        for line in example_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("GEMINI_MODEL="):
+                val = stripped.split("=", 1)[1].strip()
+                if val:
+                    return val
+    return ""
 
 
 class Settings(BaseSettings):
@@ -17,7 +32,8 @@ class Settings(BaseSettings):
 
     # Gemini
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = Field(default_factory=_default_gemini_model_from_example)
+    gemini_min_interval_seconds: float = 2.0
 
     # Firebase / Firestore
     firebase_service_account_json: str = ""
